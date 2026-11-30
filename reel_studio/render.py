@@ -1500,8 +1500,15 @@ def _page_clip(segment: Segment, sounds: Sequence[str | None] | None, spans: Seq
     if found is None:
         return None
     source, at = found
-    return page_sound.cut_clip(source, at, min(segment.source_duration, segment.output_duration),
-                               temporary / f"page-{segment.name}.wav", voice)
+    seconds = min(segment.source_duration, segment.output_duration)
+    output = temporary / f"page-{segment.name}.wav"
+    # A file the browser played in pieces on a busy host is laid in whole.
+    stalls = page_sound.stalls_in(directory, segment.offset, seconds)
+    if stalls:
+        mended = page_sound.mended_clip(source, at, seconds, output, voice, stalls)
+        if mended is not None:
+            return mended
+    return page_sound.cut_clip(source, at, seconds, output, voice)
 
 
 SOFT_DISSOLVE = 0.25

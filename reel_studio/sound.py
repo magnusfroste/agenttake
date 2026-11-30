@@ -118,26 +118,36 @@ SOUND_JS = r"""(() => {
   const end = (entry) => { if (live.delete(entry)) entry.seconds = Math.round((at() - entry.at) * 10) / 10; };
   const name = (src) => { try { const u = new URL(src, location.href); return u.pathname.split("/").pop() || u.host; } catch (e) { return String(src).slice(0, 80); } };
   const tracked = new WeakMap();
+  // Its address, so the film can have the file itself where a busy host
+  // played it in pieces; only a file anyone can fetch.
+  const address = (src) => { try { const u = new URL(src, location.href); return /^https?:$/.test(u.protocol) ? u.href : undefined; } catch (e) { return undefined; } };
   const media = (element) => {
     const known = tracked.get(element);
     if (known && live.has(known)) return known;
-    const entry = begin({kind: element.tagName === "VIDEO" ? "video" : "audio", src: name(element.currentSrc || element.src)});
+    const src = element.currentSrc || element.src;
+    const entry = begin({kind: element.tagName === "VIDEO" ? "video" : "audio", src: name(src)});
+    const url = address(src);
+    if (url) entry.url = url;
     tracked.set(element, entry);
     return entry;
+  };
+  const finish = (element, entry) => () => {
+    if (isFinite(element.duration) && element.duration > 0) entry.duration = Math.round(element.duration * 1000) / 1000;
+    end(entry);
   };
   // A media element in the page that plays by itself (autoplay).
   document.addEventListener("play", (event) => {
     const element = event.target;
     if (!(element instanceof HTMLMediaElement) || (tracked.get(element) && live.has(tracked.get(element)))) return;
     const entry = media(element);
-    const done = () => end(entry);
+    const done = finish(element, entry);
     element.addEventListener("ended", done, {once: true});
     element.addEventListener("pause", done, {once: true});
   }, true);
   const play = HTMLMediaElement.prototype.play;
   HTMLMediaElement.prototype.play = function () {
     const entry = media(this);
-    const done = () => end(entry);
+    const done = finish(this, entry);
     this.addEventListener("ended", done, {once: true});
     this.addEventListener("pause", done, {once: true});
     this.addEventListener("error", done, {once: true});
@@ -644,6 +654,144 @@ def file_levels(path: Path, start: float, seconds: float) -> list[float]:
     samples = array.array("h", result.stdout[: len(result.stdout) // 2 * 2])
     size = int(EAR_RATE * EAR_WINDOW)
     return [window_db(samples[index:index + size]) for index in range(0, len(samples) - size + 1, size)]
+
+
+# A sound file the page played, and where on the session's clock: on a busy
+# host the browser plays it in pieces. Tomten's 6.0 s greeting took 7.3 to
+# 11 s, cut by pauses of 0.4 to 1 s, while other guests' browsers took every
+# core (2026-11-30); its own buffer, a file already in memory, Web Audio and
+# a larger share of the CPU did not help. The film then has the file itself.
+SOURCES_FILE = "page-sound-sources.json"
+SOURCES_DIR = "page-sources"
+# Played this much longer than the file is long: it stalled. A sound starts
+# a tenth or two after play() on a quiet host.
+STALL_SECONDS = 0.4
+SOURCE_MAX_BYTES = 25 * 1024 * 1024
+SOURCE_TIMEOUT = 20
+
+
+def record_sources(directory: Path, sounds: Sequence[dict], page_at: float, session_at: float) -> list[dict]:
+    """Keep the files among ``sounds`` (what the page played, on its clock)
+    that played to their end, placed on the session's clock: the page's
+    ``page_at`` is the session's ``session_at``."""
+    kept = []
+    for entry in sounds:
+        url, played, length = entry.get("url"), entry.get("seconds"), entry.get("duration")
+        if not url or not isinstance(played, (int, float)) or not isinstance(length, (int, float)) or length <= 0:
+            continue
+        kept.append({"url": str(url), "start": round(session_at + float(entry.get("at", page_at)) - page_at, 3),
+                     "played": round(float(played), 3), "duration": round(float(length), 3)})
+    if kept:
+        add_sources(directory, kept)
+    return kept
+
+
+def add_sources(directory: Path, sources: Sequence[dict]) -> None:
+    path = directory / SOURCES_FILE
+    known = load_sources(directory)
+    places = {(entry["url"], entry["start"]) for entry in known}
+    known += [entry for entry in sources if (entry["url"], entry["start"]) not in places]
+    path.write_text(json.dumps(sorted(known, key=lambda entry: entry["start"])))
+
+
+def load_sources(directory: Path) -> list[dict]:
+    path = directory / SOURCES_FILE
+    try:
+        sources = json.loads(path.read_text()) if path.is_file() else []
+    except (OSError, ValueError):
+        return []
+    return [entry for entry in sources if isinstance(entry, dict) and entry.get("url")
+            and all(isinstance(entry.get(key), (int, float)) for key in ("start", "played", "duration"))]
+
+
+def stalled(entry: dict) -> bool:
+    return float(entry["played"]) - float(entry["duration"]) > STALL_SECONDS
+
+
+def fetch_source(url: str, directory: Path) -> Path | None:
+    """The file at ``url``, kept in the session (a rerender needs it again);
+    None when it cannot be had."""
+    import hashlib
+    import urllib.request
+    suffix = Path(url.split("?")[0]).suffix[:6] or ".bin"
+    folder = directory / SOURCES_DIR
+    path = folder / (hashlib.sha1(url.encode()).hexdigest()[:16] + suffix)
+    if path.is_file() and path.stat().st_size > 0:
+        return path
+    try:
+        folder.mkdir(exist_ok=True)
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (AgentTake)"})
+        with urllib.request.urlopen(request, timeout=SOURCE_TIMEOUT) as response:
+            data = response.read(SOURCE_MAX_BYTES + 1)
+        if not data or len(data) > SOURCE_MAX_BYTES:
+            return None
+        part = path.with_suffix(path.suffix + ".part")
+        part.write_bytes(data)
+        part.replace(path)
+    except (OSError, ValueError):
+        return None
+    return path
+
+
+def stalls_in(directory: Path, offset: float, seconds: float) -> list[tuple[float, float, Path]]:
+    """The files that stalled and start inside a segment (``offset`` on the
+    session's clock, ``seconds`` long), as (where in the segment, how long
+    they played, the file)."""
+    found = []
+    for entry in load_sources(directory):
+        at = float(entry["start"]) - offset
+        if not stalled(entry) or not 0.0 <= at < seconds:
+            continue
+        clean = fetch_source(str(entry["url"]), directory)
+        if clean is not None:
+            found.append((at, float(entry["played"]), clean))
+    return found
+
+
+def onset(path: Path, start: float, seconds: float) -> float | None:
+    """Where ``path`` first makes a sound after ``start``, from ``start``."""
+    for index, level in enumerate(file_levels(path, start, seconds)):
+        if level > SOUNDING_FLOOR_DB:
+            return index * EAR_WINDOW
+    return None
+
+
+def mended_clip(source: Path, start: float, seconds: float, output: Path, voice: float,
+                stalls: Sequence[tuple[float, float, Path]]) -> Path | None:
+    """cut_clip with each stalled file in ``stalls`` played whole instead:
+    the recording is silenced where the page played it in pieces, and the
+    file laid in where its first sound was heard, at the recording's level."""
+    if seconds <= 0.05:
+        return None
+    gain = clip_gain(source, start, seconds, voice)
+    if gain is None:
+        return None
+    inputs = ["-ss", f"{start:.3f}", "-t", f"{seconds:.3f}", "-i", str(source)]
+    silences, layers = [], []
+    for index, (at, played, clean) in enumerate(stalls, 1):
+        look = max(0.0, at - 0.1)
+        heard = onset(source, start + look, min(2.0, played))
+        begin = look + heard if heard is not None else at
+        silences.append(f"volume=0:enable='between(t,{max(0.0, begin - 0.02):.3f},{at + played + 0.2:.3f})'")
+        inputs += ["-i", str(clean)]
+        delay = int(round(begin * 1000))
+        layers.append(f"[{index}:a]aformat=channel_layouts=stereo,{MONO},aresample=48000,"
+                      f"adelay=delays={delay}:all=1[s{index}]")
+    fade_out = max(0.0, seconds - FADE_SECONDS)
+    graph = ";".join([
+        f"[0:a]{MONO},aresample=48000,{','.join(silences)}[r]",
+        *layers,
+        "[r]" + "".join(f"[s{index}]" for index in range(1, len(stalls) + 1))
+        + f"amix=inputs={len(stalls) + 1}:normalize=0:duration=first,volume={gain:.2f}dB,"
+        f"afade=t=in:d={FADE_SECONDS},afade=t=out:st={fade_out:.3f}:d={FADE_SECONDS}[out]",
+    ])
+    try:
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", *inputs, "-filter_complex", graph, "-map", "[out]",
+                        "-ar", "48000", "-c:a", "pcm_s16le", str(output)],
+                       capture_output=True, timeout=120, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return output if output.is_file() and output.stat().st_size > 100 else None
 
 
 # A line that starts while the page is still this close to its loud level

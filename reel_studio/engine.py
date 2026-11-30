@@ -2168,6 +2168,7 @@ class BrowserSession:
         live_annotation_id: str | None = None
         annotation_duration = 0.0
         glide_started_at: float | None = None
+        pressed_page_at: float | None = None
         # A card step's (text, background); see render.CARDS_FILE.
         card: tuple[str, str] | None = None
         # What a scroll moved: (pixels, the element's name).
@@ -2254,6 +2255,9 @@ class BrowserSession:
                     await self.page.mouse.move(x, y)
                     if glide_started_at is None:
                         glide_started_at = time.monotonic() - self.t0
+                        # The page's clock at the first press: where what it
+                        # plays sits on the session's clock.
+                        pressed_page_at = await page_sound.page_now(self.page) if action.until_quiet else None
                     if shown:
                         await self._touch_mark(x, y, True)
                     await self.page.mouse.down()
@@ -2272,6 +2276,9 @@ class BrowserSession:
                     # Tomten's greeting, a word read aloud. To its end, or
                     # with listen to its first pause after that long.
                     self.listened = await page_sound.wait_heard(self.page, self.ear, action.listen_ms)
+                    if pressed_page_at and glide_started_at is not None:
+                        page_sound.record_sources(self.directory, await page_sound.heard(self.page, pressed_page_at - 0.5),
+                                                  pressed_page_at, glide_started_at)
                     # react holds the camera on the page that long more.
                     self.heard_until = time.monotonic() - self.t0 + action.then_ms / 1000
                 if (action.then_ms or action.until_quiet) and glide_started_at is not None:

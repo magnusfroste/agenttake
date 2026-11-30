@@ -131,6 +131,52 @@ def test_a_pickup_brings_its_sound_in_where_it_was_joined(tmp_path):
     assert (session / "page-sound-61500.mka").read_bytes() == b"sound"
 
 
+def test_a_pickup_brings_the_files_its_page_played_in_on_the_session_clock(tmp_path):
+    from reel_studio import pickup
+
+    session, picked = tmp_path / "s", tmp_path / "p"
+    session.mkdir(), picked.mkdir()
+    page_sound.add_sources(picked, [{"url": "https://j.example/h.mp3", "start": 4.0, "played": 7.3, "duration": 6.0}])
+    pickup.take_in(session, picked, 61.5, None)
+    assert page_sound.load_sources(session) == [
+        {"url": "https://j.example/h.mp3", "start": 65.5, "played": 7.3, "duration": 6.0}]
+
+
+def test_the_files_the_page_played_are_placed_on_the_session_clock():
+    import tempfile
+    heard = [
+        # Tomten's greeting, played in pieces: 7.3 s for a 6 s file.
+        {"kind": "audio", "src": "halsning-01.mp3", "url": "https://j.example/roster/halsning-01.mp3",
+         "at": 40.2, "seconds": 7.3, "duration": 6.0},
+        # Still playing, a file of no address, Web Audio: nothing to lay in.
+        {"kind": "audio", "src": "dag-01.mp3", "url": "https://j.example/roster/dag-01.mp3", "at": 47.5},
+        {"kind": "audio", "src": "blob", "at": 40.3, "seconds": 2.0, "duration": 2.0},
+        {"kind": "webaudio", "src": "0.6 s buffer", "at": 40.4, "seconds": 0.6},
+    ]
+    with tempfile.TemporaryDirectory() as folder:
+        directory = Path(folder)
+        kept = page_sound.record_sources(directory, heard, page_at=40.0, session_at=75.0)
+        assert kept == [{"url": "https://j.example/roster/halsning-01.mp3", "start": 75.2, "played": 7.3, "duration": 6.0}]
+        # Recorded twice (a retake of the step), kept once.
+        page_sound.record_sources(directory, heard, page_at=40.0, session_at=75.0)
+        assert page_sound.load_sources(directory) == kept
+    assert page_sound.stalled(kept[0])
+    assert not page_sound.stalled({**kept[0], "played": 6.2})
+
+
+def test_only_a_stalled_file_that_starts_in_the_segment_is_laid_in(tmp_path, monkeypatch):
+    clean = tmp_path / "clean.mp3"
+    clean.write_bytes(b"x")
+    monkeypatch.setattr(page_sound, "fetch_source", lambda url, directory: None if "gone" in url else clean)
+    page_sound.add_sources(tmp_path, [
+        {"url": "https://j.example/a.mp3", "start": 10.5, "played": 7.3, "duration": 6.0},
+        {"url": "https://j.example/smooth.mp3", "start": 11.0, "played": 6.1, "duration": 6.0},
+        {"url": "https://j.example/gone.mp3", "start": 12.0, "played": 9.0, "duration": 6.0},
+        {"url": "https://j.example/later.mp3", "start": 30.0, "played": 9.0, "duration": 6.0},
+    ])
+    assert page_sound.stalls_in(tmp_path, 10.0, 12.0) == [(pytest.approx(0.5), 7.3, clean)]
+
+
 needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg is not installed")
 
 
@@ -164,6 +210,25 @@ def test_a_short_beep_and_a_long_tone_come_out_as_loud_and_never_over_the_ceilin
     # Asked louder than its peak allows, it stops at the ceiling.
     loud = page_sound.cut_clip(source, 3.5, 6.0, tmp_path / "loud.wav", voice=-2.0)
     assert page_sound.peak_db(loud) <= page_sound.PEAK_CEILING_DB + 0.2
+
+
+@needs_ffmpeg
+def test_a_file_played_in_pieces_is_laid_in_whole_at_the_recordings_level(tmp_path):
+    clean = tmp_path / "greeting.wav"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    "aevalsrc='0.5*sin(2*PI*440*t)':s=24000:d=2", "-ac", "1", str(clean)], check=True)
+    # The page played it from 1.0 s in two pieces, a 0.6 s pause between:
+    # 2.6 s for a 2 s file.
+    source = tmp_path / "page-sound.mka"
+    _tone(source, 6, "between(t,1,2)+between(t,2.6,3.6)")
+    plain = page_sound.cut_clip(source, 0.5, 5.0, tmp_path / "plain.wav", voice=-20.0)
+    mended = page_sound.mended_clip(source, 0.5, 5.0, tmp_path / "mended.wav", -20.0, [(0.4, 2.7, clean)])
+    assert mended
+    heard = page_sound.sounding(mended)
+    # One sound, where the page's first was heard, as long as the file.
+    assert len(heard) == 1
+    assert heard[0][0] == pytest.approx(0.5, abs=0.06) and heard[0][1] - heard[0][0] == pytest.approx(2.0, abs=0.1)
+    assert page_sound.loudness(mended) == pytest.approx(page_sound.loudness(plain), abs=1.0)
 
 
 @needs_ffmpeg
@@ -289,6 +354,8 @@ def test_the_page_says_what_it_played_and_when_it_is_quiet():
     kinds = {entry["kind"]: entry for entry in heard}
     assert set(kinds) == {"webaudio", "speech", "audio"}
     assert kinds["audio"]["src"] == "dag-01.mp3" and kinds["speech"]["text"] == "God jul"
+    # Its address, so a film can have the file where the host played it in pieces.
+    assert kinds["audio"]["url"] == "https://example.invalid/roster/dag-01.mp3"
     assert kinds["webaudio"]["src"] == "0.6 s buffer"
     assert waited < 4.5
     if not kinds["speech"]["voices"]:
