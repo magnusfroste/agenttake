@@ -58,6 +58,9 @@ def take_in(directory: Path, pickup: Path, start: float, camera: Any) -> None:
         name = f"page-sound-{round(start * 1000)}.mka"
         shutil.copyfile(pickup / span["file"], directory / name)
         page_sound.record_span(directory, name, start + float(span["video_start"]), float(span["shift"]))
+    sources = [{**entry, "start": round(float(entry["start"]) + start, 3)} for entry in page_sound.load_sources(pickup)]
+    if sources:
+        page_sound.add_sources(directory, sources)
     glides = pickup / GLIDES_FILE
     if glides.is_file():
         record = directory / GLIDES_FILE
