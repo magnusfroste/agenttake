@@ -803,6 +803,16 @@ FILM_LUFS = -14.0
 # A sample-peak limit a little under -1 dBTP: the film's sound is 24 kHz mono
 # AAC, and its peaks between samples come out higher than the samples'.
 FILM_PEAK_LIMIT = 0.84
+# The finished film's true peak, measured after the encode. The AAC encode
+# overshoots the limit by a decibel or two at a hard onset, and by how much
+# changes with the smallest change to the sound (a julkalender film with
+# Tomten's greeting came out at +0.7 dBTP, its rerender at -1.2), so the
+# limit alone cannot promise it: level_audio measures, and when a peak is over,
+# encodes again with the limit lowered by the excess and FILM_PEAK_MARGIN.
+FILM_TRUE_PEAK = -1.0
+FILM_PEAK_MARGIN = 0.5
+# Encodes level_audio tries before it keeps the one with the lowest peak.
+FILM_ENCODES = 4
 # A film quieter than this is silence, or close to it: left as it is.
 QUIET_FILM_LUFS = -50.0
 
@@ -819,12 +829,65 @@ def film_gain(audio: Path) -> float:
 def level_audio(video_path: Path, audio: Path, output_path: Path, duration: float | None = None) -> None:
     """Mux ``audio`` with ``video_path``'s picture at the film's loudness: one
     gain for the whole film, so the mix stays as it was, and a limiter with
-    its delay made good for the few peaks the gain lifts over the limit."""
+    its delay made good for the few peaks the gain lifts over the limit.
+
+    The gain is found on the limited sound, so what the limiter takes is made
+    good, and the encoded film is measured: a true peak over FILM_TRUE_PEAK
+    is limited again, lower by the excess and FILM_PEAK_MARGIN, up to
+    FILM_ENCODES encodes, and the one with the lowest peak kept."""
     gain = film_gain(audio)
-    chain = (f"volume={gain:.2f}dB,alimiter=limit={FILM_PEAK_LIMIT}:attack=5:release=50:level=false:latency=true"
-             if gain else "anull")
+    if not gain:
+        _encode_film_sound(video_path, audio, output_path, duration)
+        return
+    limit = FILM_PEAK_LIMIT
+    limited = output_path.with_name(f".{output_path.stem}-limited.wav")
+    tries: list[tuple[float, Path]] = []
+    try:
+        for attempt in range(FILM_ENCODES):
+            gain = _limit_to_loudness(audio, limited, gain, limit, duration)
+            encoded = output_path.with_name(f".{output_path.stem}-level{attempt}{output_path.suffix}")
+            _encode_film_sound(video_path, limited, encoded, duration)
+            _, peak = page_sound.loudness_and_true_peak(encoded)
+            tries.append((peak, encoded))
+            over = peak - FILM_TRUE_PEAK
+            if over <= 0:
+                break
+            limit *= 10 ** (-(over + FILM_PEAK_MARGIN) / 20)
+        os.replace(min(tries, key=lambda found: found[0])[1], output_path)
+    finally:
+        limited.unlink(missing_ok=True)
+        for _, encoded in tries:
+            encoded.unlink(missing_ok=True)
+
+
+# Passes _limit_to_loudness makes to find the gain, and how near FILM_LUFS
+# is near enough.
+LOUDNESS_PASSES = 3
+LOUDNESS_NEAR = 0.2
+
+
+def _limit_to_loudness(audio: Path, output_path: Path, gain: float, limit: float,
+                       duration: float | None) -> float:
+    """``audio`` with ``gain`` and limited at ``limit``, as a wav at
+    ``output_path``, the gain raised until the limited sound is heard at
+    FILM_LUFS (the limiter takes a little of its loudness, more the lower its
+    limit). The gain used."""
+    for done in range(1, LOUDNESS_PASSES + 1):
+        command = ["ffmpeg", "-loglevel", "error", "-y", "-i", str(audio), "-vn", "-af",
+                   f"volume={gain:.2f}dB,alimiter=limit={limit:.4f}:attack=5:release=50:level=false:latency=true"]
+        if duration is not None:
+            command += ["-t", f"{duration:.3f}"]
+        run_media([*command, "-c:a", "pcm_f32le", str(output_path)])
+        heard = page_sound.loudness(output_path)
+        if heard is None or abs(heard - FILM_LUFS) <= LOUDNESS_NEAR or done == LOUDNESS_PASSES:
+            return gain
+        gain += FILM_LUFS - heard
+    return gain
+
+
+def _encode_film_sound(video_path: Path, audio: Path, output_path: Path, duration: float | None) -> None:
     command = ["ffmpeg", "-loglevel", "error", "-y", "-i", str(video_path), "-i", str(audio),
-               "-map", "0:v", "-map", "1:a", "-af", chain]
+               "-map", "0:v", "-map", "1:a"]
     if duration is not None:
         command += ["-t", f"{duration:.3f}"]
     command += ["-c:v", "copy", "-c:a", "aac", "-b:a", "96k", str(output_path)]

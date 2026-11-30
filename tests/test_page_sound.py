@@ -423,7 +423,7 @@ def test_without_pulseaudio_nothing_changes(monkeypatch):
 
 @needs_ffmpeg
 def test_the_film_is_set_to_its_loudness_with_its_peaks_limited_and_in_time(tmp_path):
-    from reel_studio.render import FILM_LUFS, _mux_segment_audio
+    from reel_studio.render import FILM_LUFS, FILM_TRUE_PEAK, _mux_segment_audio
 
     video = tmp_path / "video.mp4"
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:size=160x90:rate=25:d=6",
@@ -436,8 +436,13 @@ def test_the_film_is_set_to_its_loudness_with_its_peaks_limited_and_in_time(tmp_
                     str(line)], check=True)
     film = tmp_path / "film.mp4"
     _mux_segment_audio(video, [(1.0, line)], film, 6.0)
-    assert page_sound.loudness(film) == pytest.approx(FILM_LUFS, abs=1.0)
+    heard, true_peak = page_sound.loudness_and_true_peak(film)
+    assert heard == pytest.approx(FILM_LUFS, abs=0.5)
+    # The peak between samples, as the platforms' re-encodes reach it, not
+    # only the samples' (a julkalender film's was +0.7 dBTP).
+    assert true_peak <= FILM_TRUE_PEAK
     assert page_sound.peak_db(film) <= -1.0
+    assert not [path.name for path in tmp_path.iterdir() if path.name.startswith(".")]
     # The click is still at 2 s.
     wave = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(film), "-f", "s16le", "-ac", "1", "-ar", "24000", "-"],
                           capture_output=True, check=True).stdout
@@ -447,6 +452,55 @@ def test_the_film_is_set_to_its_loudness_with_its_peaks_limited_and_in_time(tmp_
     assert loudest / 24000 == pytest.approx(2.0, abs=0.02)
     from reel_studio.render import probe_duration
     assert probe_duration(film) == pytest.approx(6.0, abs=0.1)
+
+
+@needs_ffmpeg
+def test_a_film_whose_encode_overshoots_is_limited_again_lower(tmp_path, monkeypatch):
+    from reel_studio import render
+
+    video = tmp_path / "video.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:size=160x90:rate=25:d=3",
+                    "-pix_fmt", "yuv420p", str(video)], check=True)
+    line = tmp_path / "line.wav"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    "aevalsrc='0.1*sin(2*PI*300*t)':s=24000:d=3", str(line)], check=True)
+    # The AAC encode overshoots by a different amount each time: the first
+    # encode is heard at +0.7 dBTP, as Tomten's greeting was, the next under.
+    peaks = iter([0.7, -1.6])
+    measured = []
+
+    def heard(path):
+        measured.append(path.name)
+        return render.FILM_LUFS, next(peaks)
+
+    monkeypatch.setattr(page_sound, "loudness_and_true_peak", heard)
+    limits = []
+    real = render._limit_to_loudness
+    monkeypatch.setattr(render, "_limit_to_loudness",
+                        lambda audio, output, gain, limit, duration: (limits.append(limit),
+                                                                      real(audio, output, gain, limit, duration))[1])
+    film = tmp_path / "film.mp4"
+    render.level_audio(video, line, film, 3.0)
+    assert len(measured) == 2
+    # Lowered by the excess over -1 dBTP and the margin: 1.7 + 0.5 dB.
+    assert limits[0] == render.FILM_PEAK_LIMIT
+    assert limits[1] == pytest.approx(render.FILM_PEAK_LIMIT * 10 ** (-2.2 / 20))
+    assert film.is_file()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["film.mp4", "line.wav", "video.mp4"]
+
+    # Never under: the encode with the lowest peak is the one kept.
+    peaks = iter([0.7, 0.2, 0.9, 0.4])
+    inodes = []
+
+    def heard_again(path):
+        inodes.append(path.stat().st_ino)
+        return render.FILM_LUFS, next(peaks)
+
+    monkeypatch.setattr(page_sound, "loudness_and_true_peak", heard_again)
+    render.level_audio(video, line, film, 3.0)
+    assert len(inodes) == render.FILM_ENCODES
+    assert film.stat().st_ino == inodes[1]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["film.mp4", "line.wav", "video.mp4"]
 
 
 def test_a_pause_is_heard_after_sound_and_not_in_silence_or_a_word():

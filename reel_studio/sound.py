@@ -391,6 +391,23 @@ def loudness(path: Path, start: float = 0.0, seconds: float | None = None, mono:
     return value if value is not None and value > -69.0 else None
 
 
+def loudness_and_true_peak(path: Path) -> tuple[float | None, float]:
+    """``path``'s integrated loudness (as loudness() gives it) and its true
+    peak, in dBTP: the peak between samples, which a decoder and the
+    platforms' re-encodes reach. In one pass, for a finished film."""
+    command = ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-vn",
+               "-af", "ebur128=peak=true", "-f", "null", "-"]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return None, -120.0
+    found = re.findall(r"I:\s+(-?[0-9.]+) LUFS", result.stderr)
+    heard = float(found[-1]) if found else None
+    peak = re.search(r"True peak:\s+Peak:\s+(-?[0-9.]+|-inf) dBFS", result.stderr)
+    true_peak = float(peak.group(1)) if peak and peak.group(1) != "-inf" else -120.0
+    return (heard if heard is not None and heard > -69.0 else None), true_peak
+
+
 def voice_loudness(clips: Sequence[Path]) -> float:
     """The narration's loudness, the level the page's sound is set to: the
     middle of its lines'."""
