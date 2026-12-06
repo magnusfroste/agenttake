@@ -1268,7 +1268,10 @@ def recipe(beat: dict, retake: bool = False) -> list[dict]:
     if shot == "system":
         # A retake is shot at the end of the session, so it opens its page.
         stays = bool(beat.get("stays")) and not retake
-        ops = _open(beat["url"], wait_text)
+        # Behind a start screen the words are only there once it is passed
+        # (Kodknäckaren's stations, 2026-12-06): wait for them after it.
+        started = bool(beat.get("start"))
+        ops = _open(beat["url"], None if started else wait_text)
         if beat.get("zoom"):
             ops.append(_act({"type": "set_zoom", "text": f"{beat['zoom']:g}", "offscreen": True}))
         ops += _start(beat.get("start"))
@@ -1279,6 +1282,9 @@ def recipe(beat: dict, retake: bool = False) -> list[dict]:
         if beat.get("setup"):
             # Whether the page was opened or stayed on.
             ops.append({"op": "setup", "js": beat["setup"]})
+        if started and wait_text:
+            ops.append(_act({"type": "wait", "ms": 300, "wait_for_text": wait_text,
+                             "wait_timeout_ms": OPEN_TIMEOUT_MS, "offscreen": True}))
         sound = beat.get("sound")
         if beat.get("taps") and sound == "first":
             said = _heard_first(line, beat["taps"], beat.get("react"), beat.get("listen"))

@@ -59,6 +59,28 @@ def test_a_canvas_game_beat_needs_no_text_to_find():
     Action(**play["action"])
 
 
+def test_words_behind_a_start_screen_are_waited_for_after_it():
+    # Kodknäckaren (2026-12-06): a station's heading is hidden until its
+    # button on the home screen is pressed.
+    beat = {"shot": "system", "url": "https://kodknackaren.example/?s=caesar", "start": ["Caesarhjulet"],
+            "setup": "M.caesar.set(0)", "wait_for_text": "yttre ring: klartext",
+            "taps": [{"text": "▶"}], "line": "Vrid ringen, och det blir hemligt."}
+    report = check([beat])
+    ops = boards.recipe(report["beats"][0])
+    goto, start = ops[0]["action"], ops[2]["action"]
+    assert goto["type"] == "goto" and "wait_for_text" not in goto and goto["settle_ms"] == 2000
+    assert start["type"] == "click" and start["text"] == "Caesarhjulet"
+    assert ops[3] == {"op": "setup", "js": "M.caesar.set(0)"}
+    wait = ops[4]["action"]
+    assert wait["type"] == "wait" and wait["wait_for_text"] == "yttre ring: klartext" and wait["offscreen"]
+    assert wait["wait_timeout_ms"] == boards.OPEN_TIMEOUT_MS
+    Action(**wait)
+    # Without a start screen the page is still waited on as it opens.
+    plain = boards.recipe(check([{k: v for k, v in beat.items() if k != "start"}])["beats"][0])
+    assert plain[0]["action"]["wait_for_text"] == "yttre ring: klartext"
+    assert all(op.get("action", {}).get("type") != "wait" or not op["action"].get("offscreen") for op in plain)
+
+
 def test_a_callout_on_a_beat_with_no_text_must_be_fixed():
     report = check([{"shot": "system", "url": GAME, "callout": "Pianot", "line": "Pianot."}])
     assert (1, "nothing_to_point_at") in {(i.get("beat"), i["category"]) for i in report["checklist"]
