@@ -49,6 +49,16 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils \
     && rm -rf /var/lib/apt/lists/*
 
+# tini as PID 1 reaps what the server cannot: every browser a probe, a
+# rehearsal or a session closes leaves its Chrome and crashpad processes to
+# PID 1, and the server never waited for them. They stayed as zombies, 227 of
+# them after a day of scouting, until the container's 512-process limit was
+# reached and ffmpeg could not start its threads: a finished shoot failed its
+# render with exit 245 (2026-12-10). Its own layer, after the browser.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
+
 # Skatteverket's open list of test personal numbers, for the check that keeps
 # a real one out of a film. Not in git; its own layer, so a code change does
 # not fetch it again. A build without network still works: every number is
@@ -67,4 +77,5 @@ RUN python3 -m pip install --break-system-packages --no-deps .
 VOLUME ["/data"]
 EXPOSE 8000
 
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python3", "-m", "reel_studio.server"]
