@@ -34,6 +34,13 @@ MEDIA_RETRY_PAUSE = 2.0
 # against the 512 AgentHotel allows a guest. Too close: take 6's first finish
 # failed there twice. At two each it peaks at 111 and takes the same time.
 JOIN_THREADS = "2"
+# And a film of many parts is joined in batches: 81 parts at two threads each
+# still went past the 512, and ffmpeg sat for an hour on an empty file
+# (Hermes Fortnox take 1, 2026-12-12). Each batch is one xfade pass into an
+# intermediate file; a last pass joins the batches with the same dissolves,
+# so every part lands where the one pass would have put it.
+JOIN_BATCH = 16
+JOIN_INTERMEDIATE_CRF = "12"
 
 
 def run_media(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
@@ -1227,6 +1234,7 @@ def plan_segments(
     order: Sequence[float] | None = None,
     cards: Sequence[bool] | None = None,
     cuts: Sequence[float] | None = None,
+    hidden: Sequence[float] | None = None,
 ) -> tuple[list[Segment], list[dict]]:
     """The windows of the recording a segmented render keeps, in order.
 
@@ -1270,6 +1278,12 @@ def plan_segments(
     began, so a shot before an offscreen goto ran into the next page loading
     (a white heise.de, a fresh chat page: Sluss take 5, 2026-11-03). A line
     longer than that footage holds the last frame, and is no warning.
+
+    ``hidden`` are the recording times of the steps left out of the video
+    (offscreen, or hidden with edit_step). A time-lapse ends at the first of
+    them after it: it ran on to the next step in the video, and a booking
+    shown at 12x swallowed the 18 minutes of steps hidden after it, 93 s of
+    film (Hermes Fortnox take 1, 2026-12-12).
     """
     ordered = sorted(
         (offset, index, clip, max(0.0, duration))
@@ -1313,6 +1327,9 @@ def plan_segments(
         if speed and speed > 1.0:
             # A time-lapse keeps all of the step's footage, sped up; it lasts
             # at least as long as its line.
+            left_out = [start for start in (hidden or ()) if offset < start < offset + available]
+            if left_out:
+                available = min(left_out) - offset
             if activity is not None:
                 active = activity(offset, offset + available)
                 available = min(available, max(active + LAPSE_TAIL, 1.0))
@@ -1361,6 +1378,7 @@ def segmented_render(
     order: Sequence[float] | None = None,
     cuts: Sequence[float] | None = None,
     sounds: Sequence[str | None] | None = None,
+    hidden: Sequence[float] | None = None,
 ) -> SegmentedRenderResult:
     """Render kept step windows from the original continuous recording.
 
@@ -1388,7 +1406,7 @@ def segmented_render(
         (lambda start, end: active_seconds(video_path, start, end)) if lapsing else None,
         glides, lambda start, end: frozen_spans(video_path, start, end), order,
         [round(offset, 3) in cards for offset, _, _ in steps] if cards else None,
-        cuts,
+        cuts, hidden,
     )
     pans = load_glides(video_path.parent) if glides is not None else {}
     if pans:
@@ -1720,32 +1738,19 @@ def _assemble_smooth(
     if config.cta_url.strip():
         kinds.append(("outro", None))
 
-    command = ["ffmpeg", "-loglevel", "error", "-y", "-filter_complex_threads", JOIN_THREADS]
-    for path, _ in parts:
-        command += ["-threads", JOIN_THREADS, "-i", str(path)]
-    chain: list[str] = []
     # The window mark: a page is scaled in, and the ink with its rounded hole
-    # laid over it, in this same pass, so the footage is not encoded an extra
+    # laid over it, in the join itself, so the footage is not encoded an extra
     # time. Cards stay full frame.
     house = sig.current()
     first_segment = 1 if _has_title_card(config) else 0
     framed = [first_segment + index for index in range(len(segment_paths))
               if not (cards and cards[index])] if "window" in house.marks else []
+    window = None
     if framed:
-        frame = window_frame(temporary / "window.png", width, height, house.ground)
-        command += ["-i", str(frame)]
-        inner_w, inner_h, left, top = window_geometry(width, height)
-        copies = "".join(f"[f{index}]" for index in framed)
-        chain.append(f"[{len(parts)}:v]format=rgba,split={len(framed)}{copies}" if len(framed) > 1
-                     else f"[{len(parts)}:v]format=rgba[f{framed[0]}]")
-        chain += [
-            f"[{index}:v]scale={inner_w}:{inner_h}:flags=lanczos,pad={width}:{height}:{left}:{top}:"
-            f"color=0x{house.ground.lstrip('#')}[p{index}];[p{index}][f{index}]overlay=0:0[w{index}]"
-            for index in framed
-        ]
-    source = lambda index: f"[w{index}]" if index in framed else f"[{index}:v]"
-    label = source(0)
-    end = probe_duration(parts[0][0])
+        window = (window_frame(temporary / "window.png", width, height, house.ground),
+                  window_geometry(width, height), house.ground, (width, height))
+    lengths = [probe_duration(path) for path, _ in parts]
+    end = lengths[0]
     placed = [{"kind": kinds[0][0], "step": kinds[0][1], "start": 0.0, "duration": round(end, 3)}]
     audio: list[tuple[float, Path]] = []
     bed: list[tuple[float, Path]] = []
@@ -1763,27 +1768,81 @@ def _assemble_smooth(
     for index in range(1, len(parts)):
         overlap = joins[index - 1] or CUT_FRAME
         start = max(0.0, end - overlap)
+        if parts[index][1] is not None:
+            audio.append((start, cast(Path, parts[index][1])))
+        heard(index, start)
+        end = start + lengths[index]
+        placed.append({"kind": kinds[index][0], "step": kinds[index][1],
+                       "start": round(start, 3), "duration": round(lengths[index], 3)})
+    body = temporary / "smooth.mp4"
+    paths = [path for path, _ in parts]
+    if len(paths) <= JOIN_BATCH:
+        _xfade_pass(paths, lengths, joins, framed, window, body)
+    else:
+        batches = [(first, min(first + JOIN_BATCH, len(paths))) for first in range(0, len(paths), JOIN_BATCH)]
+        batch_paths: list[Path] = []
+        batch_lengths: list[float] = []
+        for number, (first, last) in enumerate(batches):
+            out = temporary / f"join-{number:03d}.mp4"
+            batch_lengths.append(_xfade_pass(
+                paths[first:last], lengths[first:last], joins[first:last - 1],
+                [index - first for index in framed if first <= index < last], window, out,
+                intermediate=True,
+            ))
+            batch_paths.append(out)
+        _xfade_pass(batch_paths, batch_lengths, [joins[first - 1] for first, _ in batches[1:]], [], None, body)
+    _mux_segment_audio(body, audio, output_path, end, config.music, bed)
+    return placed
+
+
+def _xfade_pass(
+    paths: Sequence[Path],
+    lengths: Sequence[float],
+    joins: Sequence[float],
+    framed: Sequence[int],
+    window: tuple[Path, tuple[int, int, int, int], str, tuple[int, int]] | None,
+    out: Path,
+    intermediate: bool = False,
+) -> float:
+    """One ffmpeg pass: paths joined by xfade, joins[i] the dissolve before
+    paths[i + 1] (0 is a cut), framed the positions that get the window mark.
+    Returns the joined length, as the chain's offsets count it."""
+    command = ["ffmpeg", "-loglevel", "error", "-y", "-filter_complex_threads", JOIN_THREADS]
+    for path in paths:
+        command += ["-threads", JOIN_THREADS, "-i", str(path)]
+    chain: list[str] = []
+    if framed and window is not None:
+        frame, (inner_w, inner_h, left, top), ground, (width, height) = window
+        command += ["-i", str(frame)]
+        copies = "".join(f"[f{index}]" for index in framed)
+        chain.append(f"[{len(paths)}:v]format=rgba,split={len(framed)}{copies}" if len(framed) > 1
+                     else f"[{len(paths)}:v]format=rgba[f{framed[0]}]")
+        chain += [
+            f"[{index}:v]scale={inner_w}:{inner_h}:flags=lanczos,pad={width}:{height}:{left}:{top}:"
+            f"color=0x{ground.lstrip('#')}[p{index}];[p{index}][f{index}]overlay=0:0[w{index}]"
+            for index in framed
+        ]
+    marked = set(framed) if window is not None else set()
+    source = lambda index: f"[w{index}]" if index in marked else f"[{index}:v]"
+    label = source(0)
+    end = lengths[0]
+    for index in range(1, len(paths)):
+        overlap = joins[index - 1] or CUT_FRAME
+        start = max(0.0, end - overlap)
         chain.append(
             f"{label}{source(index)}xfade=transition=fade:duration={overlap:.3f}"
             f":offset={start:.3f}[v{index}]"
         )
         label = f"[v{index}]"
-        if parts[index][1] is not None:
-            audio.append((start, cast(Path, parts[index][1])))
-        heard(index, start)
-        length = probe_duration(parts[index][0])
-        end = start + length
-        placed.append({"kind": kinds[index][0], "step": kinds[index][1],
-                       "start": round(start, 3), "duration": round(length, 3)})
-    body = temporary / "smooth.mp4"
+        end = start + lengths[index]
     command += (
         ["-filter_complex", ";".join(chain), "-map", label] if chain else ["-map", "0:v"]
     )
-    command += ["-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                "-r", "25", str(body)]
+    command += ["-an", "-c:v", "libx264", "-preset", "veryfast",
+                *(["-crf", JOIN_INTERMEDIATE_CRF] if intermediate else []),
+                "-pix_fmt", "yuv420p", "-r", "25", str(out)]
     run_media(command)
-    _mux_segment_audio(body, audio, output_path, end, config.music, bed)
-    return placed
+    return end
 
 
 STORYBOARD_FILE = "storyboard.json"

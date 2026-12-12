@@ -619,6 +619,17 @@ def mark_session_error(session_id: str) -> None:
         )
 
 
+def mark_render_failed(session_id: str, video_path: str) -> None:
+    """Record that a session's recording is kept but its render failed: an
+    error with a video path, which edits and rerender can still finish."""
+    init_schema()
+    with _lock, _connect() as connection:
+        connection.execute(
+            "UPDATE sessions SET status = 'error', finished_at = ?, video_path = ? WHERE id = ?",
+            (_now(), video_path, session_id),
+        )
+
+
 def list_sessions(limit: int = 20) -> list[dict[str, Any]]:
     limit = max(1, min(limit, 100))
     init_schema()

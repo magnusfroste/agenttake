@@ -1439,6 +1439,10 @@ def step_hold_seconds(step: dict, narration_duration: float) -> float:
     holds gone (2026-10-09). The caption's own length is stored with the step
     now; a step recorded before that has none, and keeps the old behaviour.
     """
+    if step.get("action_type") == "wait" and float(step.get("speed") or 1.0) > 1.0:
+        # A time-lapse wait's ms is the time it covers, shown sped up, not a
+        # hold: a 10 s wait at 10x held 10 s (Hermes Fortnox take 1, 2026-12-12).
+        return narration_duration
     return max(narration_duration, float(step.get("annotation_seconds") or 0.0))
 
 
@@ -4306,7 +4310,8 @@ async def begin_shot(
     ],
     zoom: Annotated[
         float | None,
-        Field(description="Overrides the framing's zoom: 1 (whole page) to 2.5."),
+        Field(description="Overrides the framing's zoom: 1 (whole page) to 2.5. Kept as given: a focus_ref "
+                          "element too big for it is centred, not shown whole."),
     ] = None,
     focus_ref: str | None = None,
     focus_text: str | None = None,
@@ -4356,6 +4361,9 @@ async def begin_shot(
             focus_ref.strip() if focus_ref else None,
             focus_text.strip() if focus_text else None,
             move_seconds,
+            # A zoom the director gave is the zoom: an element too big for it
+            # is centred, not the zoom lowered until it fits.
+            keep_zoom=zoom is not None,
         ))
     return result
 
@@ -4606,6 +4614,10 @@ def _editable_session(session_id: str) -> tuple[dict | None, dict | None]:
             "hint": "finish_status(job_id) until it is done, then edit and rerender.",
         }
     video_path = Path(session["video_path"]) if session.get("video_path") else None
+    if _render_failed(session):
+        # Its render failed but the recording is kept: edits and rerender
+        # make the video (see _keep_for_rerender).
+        return session, None
     if session["status"] != "finished" or video_path is None or not video_path.is_file():
         return None, {
             "ok": False,
@@ -4935,6 +4947,7 @@ async def _rerender(job: "FinishJob", session: dict, voice: str | None, provider
     render_order: list[int] = []
     render_cuts: list[float] = []
     render_sounds: list[str | None] = []
+    render_hidden: list[float] = []
     lead_in = wants_lead_in(session["steps"])
     steps = session["steps"]
     # Where each step plays (edit_step position); the steps themselves stay in
@@ -4973,6 +4986,8 @@ async def _rerender(job: "FinishJob", session: dict, voice: str | None, provider
             started = step.get("started_seconds")
             render_cuts.append(float(offset if started is None else started))
         if step.get("offscreen"):
+            started = step.get("started_seconds")
+            render_hidden.append(float(offset if started is None else started))
             continue
         render_steps.append((offset, clip, step_hold_seconds(step, duration)))
         render_pages.append(step.get("url") or "")
@@ -4997,6 +5012,7 @@ async def _rerender(job: "FinishJob", session: dict, voice: str | None, provider
             render_config, Camera.load(output_dir), render_pages,
             render_floors, lead_in, render_speeds, render_glides,
             order=render_order, cuts=render_cuts, sounds=render_sounds,
+            hidden=render_hidden,
         )
         await asyncio.to_thread(write_storyboard, output_dir, video_path, getattr(result, "timeline", []) or [])
         warnings = result.warnings
@@ -5016,6 +5032,9 @@ async def _rerender(job: "FinishJob", session: dict, voice: str | None, provider
         duration = await asyncio.to_thread(probe_duration, video_path)
         if reordered:
             warnings = ["Steps play in recording order: moving a step needs the segmented render (REEL_SEGMENTED)."]
+    if _render_failed(session):
+        # The first render that works finishes the session.
+        store.finish_session(session_id, str(video_path), public_video_url(session_id) or None, duration)
     store.update_session_duration(session_id, duration)
     # What a person approved is not this cut any more.
     store.set_approved(session_id, False)
@@ -5588,6 +5607,13 @@ async def finish(session_id: str) -> dict:
                     "message": f"Session already finished: {session_id}",
                 },
             }
+        if stored is not None and _render_failed(stored):
+            return {
+                "ok": False,
+                "error": {"type": "render_failed",
+                          "message": f"{session_id} was recorded but its render failed; the recording is kept."},
+                "hint": "rerender(session_id) renders it again; edit_step first to leave steps out.",
+            }
         return {
             "ok": False,
             "error": {
@@ -5649,6 +5675,32 @@ async def _run_finish(job: FinishJob, session: Any) -> dict:
                 "error": {"type": "finish_failed", "message": str(exc)}}
 
 
+def _render_failed(stored: dict) -> bool:
+    """A session whose render failed with its recording kept (see
+    _keep_for_rerender): an error that has a video path."""
+    video_path = stored.get("video_path")
+    return (stored.get("status") == "error" and bool(video_path)
+            and (Path(video_path).parent / "screen.mp4").is_file())
+
+
+def _keep_for_rerender(session_id: str, session: Any) -> bool:
+    """After a failed render, keep a recorded session editable.
+
+    The browser is closed by then, so the live session is gone; it used to
+    be dropped by the idle reaper as an error, with its recording on disk and
+    no tool that could reach it: Hermes Fortnox take 1's join hung, and the
+    83 MB recording could only be rendered again by hand (2026-12-12).
+    """
+    directory = getattr(session, "directory", None)
+    if not directory:
+        return False
+    recording = Path(directory) / "screen.mp4"
+    if not recording.is_file() or recording.stat().st_size == 0:
+        return False
+    store.mark_render_failed(session_id, str(Path(directory) / "video.mp4"))
+    sessions.pop(session_id, None)
+    return True
+
 async def _render_and_publish(job: FinishJob, session: Any) -> dict:
     session_id = job.session_id
     try:
@@ -5661,10 +5713,13 @@ async def _render_and_publish(job: FinishJob, session: Any) -> dict:
             "error": {"type": "recording_missing", "message": str(exc)},
         }
     except Exception as exc:
+        kept = _keep_for_rerender(session_id, session)
         return {
             "ok": False,
             "status": "failed",
             "error": {"type": "finish_failed", "message": str(exc)},
+            **({"hint": "The recording is kept: edit_step / update_step_narration if needed, "
+                        "then rerender(session_id) renders it again."} if kept else {}),
         }
     public_base_url = os.environ.get("REEL_PUBLIC_BASE_URL", "").rstrip("/")
     video_url = (

@@ -185,6 +185,24 @@ def test_smooth_assembly_overlaps_and_keeps_the_narration(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required")
+def test_a_film_of_many_parts_is_joined_in_batches_to_the_same_length(tmp_path, monkeypatch):
+    """81 parts in one pass hung ffmpeg at a guest's 512 processes (Hermes
+    Fortnox take 1, 2026-12-12): batches must land every part where one pass
+    would have put it."""
+    colours = ["black", "white", "gray", "red", "blue"]
+    paths = [_clip(tmp_path / f"p{number}.mp4", colour, 1.0) for number, colour in enumerate(colours)]
+    pages = ["p"] * len(paths)
+    config = render.RenderConfig()
+    one = render._assemble_smooth(paths, pages, [None] * 5, tmp_path / "one.mp4", (320, 176), config, tmp_path)
+    monkeypatch.setattr(render, "JOIN_BATCH", 2)
+    batched = render._assemble_smooth(paths, pages, [None] * 5, tmp_path / "batched.mp4", (320, 176), config, tmp_path)
+    assert batched == one
+    assert (tmp_path / "join-002.mp4").exists() and not (tmp_path / "join-003.mp4").exists()
+    assert render.probe_duration(tmp_path / "batched.mp4") == pytest.approx(
+        render.probe_duration(tmp_path / "one.mp4"), abs=0.08)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required")
 def test_a_hero_card_is_built_on_a_still_from_the_video(tmp_path):
     video = _clip(tmp_path / "v.mp4", "teal", 1.0, "640x360")
     config = render.RenderConfig(title="Hero", cta_url="https://example.com")

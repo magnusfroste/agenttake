@@ -278,6 +278,25 @@ def test_the_join_asks_for_few_threads_per_part(monkeypatch, tmp_path):
     assert len(inputs) == 3 and all(command[index - 2:index] == ["-threads", render.JOIN_THREADS] for index in inputs)
 
 
+def test_no_join_pass_decodes_more_than_a_batch(monkeypatch, tmp_path):
+    """81 parts in one pass went past a guest's 512 processes and hung."""
+    seen = []
+    monkeypatch.setattr(render, "run_media", lambda command, **kwargs: seen.append(command))
+    monkeypatch.setattr(render, "probe_duration", lambda path: 3.0)
+    monkeypatch.setattr(render, "probe_video_size", lambda path: (320, 176))
+    monkeypatch.setattr(render, "_mux_segment_audio", lambda *args, **kwargs: None)
+    monkeypatch.setattr(render, "choose_transitions", lambda paths, pages, temporary: [0.5] * (len(paths) - 1))
+    paths = [tmp_path / f"part-{number}.mp4" for number in range(81)]
+    placed = render._assemble_smooth(paths, [""] * 81, [None] * 81, tmp_path / "out.mp4", None,
+                                     render.RenderConfig(), tmp_path)
+    inputs = [command.count("-i") for command in seen]
+    assert max(inputs) <= render.JOIN_BATCH and len(seen) == 7
+    assert seen[-1][-1] == str(tmp_path / "smooth.mp4")
+    # The last pass joins the six batches with the same 0.5 s dissolves.
+    assert seen[-1][seen[-1].index("-filter_complex") + 1].count("duration=0.500") == 5
+    assert placed[-1]["start"] == 80 * 2.5
+
+
 def test_the_recorder_gets_time_to_finish_its_file(monkeypatch):
     waited = []
 
