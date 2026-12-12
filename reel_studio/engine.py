@@ -869,6 +869,9 @@ class BrowserSession:
     popups: list = field(default_factory=list)
     # Each timeline step's speed: above 1, its footage plays as a time-lapse.
     timeline_speeds: list[float] = field(default_factory=list)
+    # Recording times of the steps done offscreen: a time-lapse ends at the
+    # first one after it (plan_segments hidden).
+    timeline_hidden: list[float] = field(default_factory=list)
     # Each timeline step's narration length when it is a glide, else None.
     timeline_glides: list[float | None] = field(default_factory=list)
     # Each timeline step: True when it is a mid-film card (cards.json).
@@ -899,6 +902,10 @@ class BrowserSession:
         if 0 not in keep:
             # The film no longer opens on that step's page.
             self.offscreen_first = True
+        # A dropped step is left out like an offscreen one: a time-lapse
+        # before it ends where it began.
+        self.timeline_hidden = sorted([*self.timeline_hidden,
+                                       *(offset for offset, _, _ in self.timeline if round(offset, 3) in drop)])
         for name in ("timeline", "timeline_pages", "timeline_floors", "timeline_speeds",
                      "timeline_glides", "timeline_cards", "timeline_sounds"):
             values = getattr(self, name, None)
@@ -1480,7 +1487,7 @@ class BrowserSession:
         element_frame = None
         if box and not box_is_text and self.camera is not None:
             box = await self._iframe_content_box(target, box) or box
-            element_frame = self._above_band(box, level)
+            element_frame = self._above_band(box, level, keep=keep_zoom)
             level = element_frame[0]
         elif box and fit and self.camera is not None:
             level = self.camera.fit_zoom(box, level, SUBTITLE_LIFT if lift else 0.0)
@@ -1590,12 +1597,15 @@ class BrowserSession:
             self.pending_facts = None
             self.form_framed = False
 
-    def _above_band(self, box: dict, zoom: float) -> tuple[float, float, float]:
+    def _above_band(self, box: dict, zoom: float, keep: bool = False) -> tuple[float, float, float]:
         """(zoom, cx, cy) that shows a box whole, up to ``zoom``, in the part of
-        the frame above the subtitle band, with a margin around it."""
+        the frame above the subtitle band, with a margin around it. ``keep``
+        is a zoom the director asked for: the box is centred at that zoom even
+        when it is too big to be seen whole (a voucher inside a remote screen
+        pane, Hermes Fortnox take 1, 2026-12-12: 1.6 came out as 1.1)."""
         width, height = max(box["width"], 1.0), max(box["height"], 1.0)
-        level = min(zoom, self.width * (1 - 2 * FRAME_PAD) / width,
-                    self.height * (1 - FRAME_BAND - 2 * FRAME_PAD) / height)
+        level = zoom if keep else min(zoom, self.width * (1 - 2 * FRAME_PAD) / width,
+                                      self.height * (1 - FRAME_BAND - 2 * FRAME_PAD) / height)
         level = max(level, 1.0)
         view_height = self.height / level
         top = box["y"] + height / 2 - view_height * (1 - FRAME_BAND) / 2
@@ -2586,7 +2596,9 @@ class BrowserSession:
                 # render kept 1.4 s of a 3 s wait on the studio after sign-in,
                 # and the design waiting there flashed by (certera.ink take 6,
                 # 2026-11-11).
-                if not action.offscreen:
+                # A time-lapse wait is shown sped up, not held: its ms is
+                # the time it covers (Hermes Fortnox take 1, 2026-12-12).
+                if not action.offscreen and action.speed <= 1.0:
                     annotation_duration = max(annotation_duration, min(action.ms / 1000, 20.0))
             action_finished_at = time.monotonic() - self.t0
             if self.page.url != before_url:
@@ -2733,6 +2745,7 @@ class BrowserSession:
             # the renderer cuts from, so the footage around it is cut away.
             if not self.timeline:
                 self.offscreen_first = True
+            self.timeline_hidden.append(action_started_at)
         else:
             if clip:
                 self.narrations.append((offset, clip, narration))
@@ -2877,7 +2890,7 @@ class BrowserSession:
         segments, _ = plan_segments(
             self.timeline, max(elapsed, 0.001), self.timeline_floors,
             keeps_lead_in(self), self.timeline_speeds, None, self.timeline_glides,
-            cards=self.timeline_cards, cuts=self.timeline_cuts,
+            cards=self.timeline_cards, cuts=self.timeline_cuts, hidden=self.timeline_hidden,
         )
         cards = CARD_DURATION * (
             bool(self.render_config.title.strip() and self.render_config.title_at == "card")
@@ -2931,7 +2944,7 @@ class BrowserSession:
                 self.render_config, self.camera, self.timeline_pages,
                 self.timeline_floors, keeps_lead_in(self), self.timeline_speeds,
                 self.timeline_glides, cuts=self.timeline_cuts,
-                sounds=self.timeline_sounds,
+                sounds=self.timeline_sounds, hidden=self.timeline_hidden,
             )
             write_storyboard(self.directory, final, result.timeline)
         else:
