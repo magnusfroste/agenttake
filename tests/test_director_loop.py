@@ -283,7 +283,7 @@ class FocusSession(FakeSession):
     async def assert_visible(self, text):
         return {"visible": False, "box": None, "in_viewport": False}
 
-    async def set_shot(self, framing, zoom=None, focus_ref=None, focus_text=None, move_seconds=None):
+    async def set_shot(self, framing, zoom=None, focus_ref=None, focus_text=None, move_seconds=None, **kwargs):
         return {"camera_zoom": 1.0}
 
 

@@ -904,7 +904,7 @@ class BrowserSession:
             self.offscreen_first = True
         # A dropped step is left out like an offscreen one: a time-lapse
         # before it ends where it began.
-        self.timeline_hidden = sorted([*self.timeline_hidden,
+        self.timeline_hidden = sorted([*getattr(self, "timeline_hidden", []),
                                        *(offset for offset, _, _ in self.timeline if round(offset, 3) in drop)])
         for name in ("timeline", "timeline_pages", "timeline_floors", "timeline_speeds",
                      "timeline_glides", "timeline_cards", "timeline_sounds"):
@@ -2890,7 +2890,7 @@ class BrowserSession:
         segments, _ = plan_segments(
             self.timeline, max(elapsed, 0.001), self.timeline_floors,
             keeps_lead_in(self), self.timeline_speeds, None, self.timeline_glides,
-            cards=self.timeline_cards, cuts=self.timeline_cuts, hidden=self.timeline_hidden,
+            cards=self.timeline_cards, cuts=self.timeline_cuts, hidden=getattr(self, "timeline_hidden", None),
         )
         cards = CARD_DURATION * (
             bool(self.render_config.title.strip() and self.render_config.title_at == "card")
