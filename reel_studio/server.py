@@ -1989,9 +1989,23 @@ async def reap_idle_sessions(now: float | None = None) -> list[str]:
         except Exception:
             pass
         store.mark_session_error(session_id)
+        kept = _has_a_line(session_id) and _keep_for_rerender(session_id, session)
         reaped.append(session_id)
-        print(f"[agenttake] stopped idle session {session_id}: no tool call for {idle_timeout_seconds():.0f}s", flush=True)
+        print(f"[agenttake] stopped idle session {session_id}: no tool call for {idle_timeout_seconds():.0f}s"
+              + ("; its recording is kept: edit the steps and rerender to cut it" if kept else ""), flush=True)
     return reaped
+
+
+def _has_a_line(session_id: str) -> bool:
+    """Whether a session recorded at least one narrated step: a take worth
+    keeping, not one that was started and left. Hermes Fortnox take 3 sat
+    idle after its agent finished (the director's waiter never fired) and
+    was reaped with its whole booking recorded; it could only be cut after
+    marking it by hand (2026-12-15). A reaped take with a line is now kept
+    like a failed render, so edit_step, update_step_narration, edit_cards
+    and rerender reach it."""
+    stored = store.get_session(session_id) or {}
+    return any((step.get("narration_text") or "").strip() for step in stored.get("steps") or [])
 
 
 _reaper_task: asyncio.Task | None = None

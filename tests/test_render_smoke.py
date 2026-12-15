@@ -20,6 +20,15 @@ def test_card_text_keeps_short_text_on_one_line():
     assert render.wrap_card_text("Short title", max_chars=28) == ["Short title"]
 
 
+def test_card_text_breaks_where_the_author_wrote_a_newline():
+    lines = render.wrap_card_text("Liteit & Autoversio\nPrivata agenter för känslig data", max_chars=28)
+    assert lines == ["Liteit & Autoversio", "Privata agenter för känslig", "data"]
+    assert render.wrap_card_text("Liteit & Autoversio\nPrivat AI för känslig data", max_chars=28) == [
+        "Liteit & Autoversio", "Privat AI för känslig data"]
+    assert render.wrap_card_text("Utan API.\nBara skärmen.", max_chars=28) == ["Utan API.", "Bara skärmen."]
+    assert render.wrap_card_text("One\n\nTwo", max_chars=28) == ["One", "Two"]
+
+
 
 
 def _run_ffmpeg(*args: str) -> None:

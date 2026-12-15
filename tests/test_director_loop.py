@@ -773,3 +773,35 @@ def test_a_line_already_spoken_in_the_voice_is_reused_not_bought_again(mods, tmp
     # Another voice or another line is not a match.
     assert store.spoken_clip("Room to grow.", "voice-y", "elevenlabs") is None
     assert store.spoken_clip("Room to shrink.", "voice-x", "elevenlabs") is None
+
+
+def test_a_reaped_take_with_a_line_stays_editable(mods, monkeypatch, tmp_path):
+    server, store, _ = mods
+    monkeypatch.setenv("REEL_IDLE_TIMEOUT_SECONDS", "60")
+    _new_session(store, "s-idle-with-line")
+    store.append_step("s-idle-with-line", "card", None, "https://example.com", "t", "A receipt goes in.", 0, 0.0, None,
+                      True, None, "en-US-JennyNeural")
+    (tmp_path / "screen.mp4").write_bytes(b"recorded")
+    session = FakeSession()
+    session.directory = tmp_path
+    server.sessions["s-idle-with-line"] = session
+    assert "s-idle-with-line" in asyncio.run(server.reap_idle_sessions(now=10_000.0))
+    stored = store.get_session("s-idle-with-line")
+    assert stored["status"] == "error" and stored["video_path"] == str(tmp_path / "video.mp4")
+    edited, error = server._editable_session("s-idle-with-line")
+    assert error is None and edited["id"] == "s-idle-with-line"
+
+
+def test_a_reaped_session_without_a_line_is_not_kept(mods, monkeypatch, tmp_path):
+    server, store, _ = mods
+    monkeypatch.setenv("REEL_IDLE_TIMEOUT_SECONDS", "60")
+    _new_session(store, "s-idle-no-line")
+    store.append_step("s-idle-no-line", "click", "button:x", "https://example.com", "t", "", 0, 0.0, None,
+                      True, None, "en-US-JennyNeural")
+    (tmp_path / "screen.mp4").write_bytes(b"recorded")
+    session = FakeSession()
+    session.directory = tmp_path
+    server.sessions["s-idle-no-line"] = session
+    asyncio.run(server.reap_idle_sessions(now=10_000.0))
+    assert not store.get_session("s-idle-no-line")["video_path"]
+    assert server._editable_session("s-idle-no-line")[1]["error"]["type"] == "session_not_finished"
