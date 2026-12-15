@@ -260,13 +260,24 @@ def _escape_drawtext(text: str) -> str:
 
 
 def wrap_card_text(text: str, max_chars: int = 28) -> list[str]:
-    """Wrap title-card text at word boundaries for safe video margins."""
+    """Wrap card text at word boundaries for safe video margins.
+
+    A newline the author wrote starts a new line, and each line is wrapped
+    on its own: textwrap alone reads a newline as a space, so the closing
+    card "Liteit & Autoversio\nPrivata agenter för känslig data" came out
+    as "Liteit & Autoversio Privata / agenter för känslig data" (2026-12-15).
+    """
     text = text.strip()
     if not text:
         return []
-    return textwrap.wrap(
-        text, width=max_chars, break_long_words=False, break_on_hyphens=False,
-    ) or [text]
+    lines: list[str] = []
+    for paragraph in text.splitlines():
+        paragraph = paragraph.strip()
+        if paragraph:
+            lines.extend(textwrap.wrap(
+                paragraph, width=max_chars, break_long_words=False, break_on_hyphens=False,
+            ) or [paragraph])
+    return lines or [text]
 
 
 CARD_DIM = 0.4
